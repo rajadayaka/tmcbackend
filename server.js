@@ -12,7 +12,7 @@ const multer = require('multer');
 const upload = multer();
 
 const app = express();
-const PORT = process.env.PORT || 5000;
+const PORT = process.env.PORT || 8080;
 
 // Increase timeout for long-running BigQuery streams (10 minutes)
 const TIMEOUT_MS = 10 * 60 * 1000;
@@ -59,6 +59,19 @@ async function executeStandardQueryStream(query, onData, onEnd, onError) {
         onError(e);
     }
 }
+
+const TZ_OFFSETS = {
+    'EST': '-05:00',
+    'EDT': '-04:00',
+    'CST': '-06:00',
+    'CDT': '-05:00',
+    'MST': '-07:00',
+    'MDT': '-06:00',
+    'PST': '-08:00',
+    'PDT': '-07:00',
+    'HST': '-10:00',
+    'HDT': '-09:00'
+};
 
 // --- ROUTES ---
 
@@ -119,27 +132,79 @@ app.get('/get_camera_locations', async (req, res) => {
     }
 });
 
+// GET /get_exit_lines
+app.get('/get_exit_lines', async (req, res) => {
+    try {
+        const { state, route, start_mile, end_mile } = req.query;
+
+        if (!route || start_mile === undefined || end_mile === undefined) {
+            return res.status(400).json({ error: "Required params: route, start_mile, end_mile" });
+        }
+        const sMile = parseFloat(start_mile);
+        const eMile = parseFloat(end_mile);
+        const stateParam = state || 'AL';
+
+        // We'll fetch for both directions if they exist, or the frontend can filter.
+        // The table has interstate_dir like 'I-10 E'
+        const query = `
+        SELECT interstate_dir, CAST(milepost AS FLOAT64) AS milepost, exit
+        FROM \`tmc-dashboards.Heatmap.exit_lines\`
+        WHERE state = @state
+          AND (interstate_dir LIKE @route_pattern_1 OR interstate_dir LIKE @route_pattern_2)
+          AND milepost >= @min_mile
+          AND milepost <= @max_mile
+        ORDER BY milepost ASC
+        `;
+
+        const options = {
+            query: query,
+            params: {
+                state: stateParam,
+                route_pattern_1: `${route} %`,
+                route_pattern_2: `${route.replace('-', '')} %`,
+                min_mile: Math.min(sMile, eMile),
+                max_mile: Math.max(sMile, eMile)
+            }
+        };
+
+        const [rows] = await bigquery.query(options);
+        res.json(rows);
+
+    } catch (e) {
+        console.error("Error in /get_exit_lines:", e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
 // CAR: POST /generate_heatmap_car
 app.post('/generate_heatmap_car', upload.none(), (req, res) => {
-    const { start_date, end_date, direction, start_mm, end_mm, state } = req.body;
-    handleCarRequest(state || 'IN', direction, start_date, end_date, parseFloat(start_mm), parseFloat(end_mm), res);
+    const { start_date, end_date, direction, start_mm, end_mm, state, timezone } = req.body;
+    handleCarRequest(state || 'IN', direction, start_date, end_date, parseFloat(start_mm), parseFloat(end_mm), res, timezone);
 });
 
 // TRUCK: POST /generate_heatmap_truck
 app.post('/generate_heatmap_truck', upload.none(), (req, res) => {
-    const { start_date, end_date, direction, start_mm, end_mm, state } = req.body;
-    handleTruckRequest(state || 'IN', direction, start_date, end_date, parseFloat(start_mm), parseFloat(end_mm), res);
+    const { start_date, end_date, direction, start_mm, end_mm, state, timezone } = req.body;
+    handleTruckRequest(state || 'IN', direction, start_date, end_date, parseFloat(start_mm), parseFloat(end_mm), res, timezone);
 });
 
 // GET endpoints matching heatmap-dashboard-frontend-master params
+app.get('/api/heatmap/getMiles/:state/:roadName/:startDate/:endDate/:startmm/:endmm/:timezone', (req, res) => {
+    const { state, roadName, startDate, endDate, startmm, endmm, timezone } = req.params;
+    handleCarRequest(state, roadName, startDate, endDate, parseFloat(startmm), parseFloat(endmm), res, timezone);
+});
 app.get('/api/heatmap/getMiles/:state/:roadName/:startDate/:endDate/:startmm/:endmm', (req, res) => {
     const { state, roadName, startDate, endDate, startmm, endmm } = req.params;
-    handleCarRequest(state, roadName, startDate, endDate, parseFloat(startmm), parseFloat(endmm), res);
+    handleCarRequest(state, roadName, startDate, endDate, parseFloat(startmm), parseFloat(endmm), res, 'EST');
 });
 
+app.get('/api/heatmap/getMiles_truck/:state/:roadName/:startDate/:endDate/:startmm/:endmm/:timezone', (req, res) => {
+    const { state, roadName, startDate, endDate, startmm, endmm, timezone } = req.params;
+    handleTruckRequest(state, roadName, startDate, endDate, parseFloat(startmm), parseFloat(endmm), res, timezone);
+});
 app.get('/api/heatmap/getMiles_truck/:state/:roadName/:startDate/:endDate/:startmm/:endmm', (req, res) => {
     const { state, roadName, startDate, endDate, startmm, endmm } = req.params;
-    handleTruckRequest(state, roadName, startDate, endDate, parseFloat(startmm), parseFloat(endmm), res);
+    handleTruckRequest(state, roadName, startDate, endDate, parseFloat(startmm), parseFloat(endmm), res, 'EST');
 });
 
 // --- HANDLERS ---
@@ -158,8 +223,10 @@ const formatTimestamp = (ts) => {
     return formatted;
 };
 
-async function handleCarRequest(state, roadName, startDate, endDate, startmm, endmm, res) {
-    console.log(`[Car] Aggregated Streaming Request: [${state}] ${roadName} ${startDate} to ${endDate} (${startmm} to ${endmm})`);
+async function handleCarRequest(state, roadName, startDate, endDate, startmm, endmm, res, timezone = 'EST') {
+    console.log(`[Car] Aggregated Streaming Request: [${state}] ${roadName} ${startDate} to ${endDate} (${startmm} to ${endmm}) TZ: ${timezone}`);
+
+    const tzOffset = TZ_OFFSETS[timezone] || '-05:00';
 
     // Calculate Dynamic aggregation based on mileage range
     const deltaMM = Math.abs(endmm - startmm);
@@ -183,7 +250,7 @@ async function handleCarRequest(state, roadName, startDate, endDate, startmm, en
        UNIX_SECONDS(
      TIMESTAMP_SECONDS(
        DIV(
-         UNIX_SECONDS(TIMESTAMP(DATETIME(timestamp, 'America/New_York'))), 
+         UNIX_SECONDS(TIMESTAMP(DATETIME(timestamp, '${tzOffset}'))), 
          ${binSeconds}
        ) * ${binSeconds}
      )
@@ -194,7 +261,7 @@ async function handleCarRequest(state, roadName, startDate, endDate, startmm, en
     LEFT JOIN
       shapefiles.smart_polys p ON p.id = a.id
     WHERE
-        timestamp >= TIMESTAMP('${startDate}', 'America/New_York') AND timestamp < TIMESTAMP('${endDate}', 'America/New_York')
+        timestamp >= TIMESTAMP('${startDate}', '${tzOffset}') AND timestamp < TIMESTAMP('${endDate}', '${tzOffset}')
         AND state = '${state}' AND route ='${roadName}' AND mm BETWEEN ${startmm} AND ${endmm}
     GROUP BY bin, mm
     ORDER BY bin, mm ASC
@@ -277,8 +344,10 @@ async function handleCarRequest(state, roadName, startDate, endDate, startmm, en
     }
 }
 
-async function handleTruckRequest(state, roadName, startDate, endDate, startmm, endmm, res) {
-    console.log(`[Truck] Aggregated Streaming Request: [${state}] ${roadName} ${startDate} to ${endDate} (${startmm} to ${endmm})`);
+async function handleTruckRequest(state, roadName, startDate, endDate, startmm, endmm, res, timezone = 'EST') {
+    console.log(`[Truck] Aggregated Streaming Request: [${state}] ${roadName} ${startDate} to ${endDate} (${startmm} to ${endmm}) TZ: ${timezone}`);
+
+    const tzOffset = TZ_OFFSETS[timezone] || '-05:00';
 
     // Calculate Dynamic aggregation based on mileage range
     const deltaMM = Math.abs(endmm - startmm);
@@ -302,7 +371,7 @@ async function handleTruckRequest(state, roadName, startDate, endDate, startmm, 
        UNIX_SECONDS(
      TIMESTAMP_SECONDS(
        DIV(
-         UNIX_SECONDS(TIMESTAMP(DATETIME(timestamp, 'America/New_York'))), 
+         UNIX_SECONDS(TIMESTAMP(DATETIME(timestamp, '${tzOffset}'))), 
          ${binSeconds}
        ) * ${binSeconds}
      )
@@ -313,7 +382,7 @@ async function handleTruckRequest(state, roadName, startDate, endDate, startmm, 
     LEFT JOIN
       shapefiles.smart_polys p ON p.id = a.id
     WHERE
-     timestamp >= TIMESTAMP('${startDate}', 'America/New_York') AND timestamp < TIMESTAMP('${endDate}', 'America/New_York')
+     timestamp >= TIMESTAMP('${startDate}', '${tzOffset}') AND timestamp < TIMESTAMP('${endDate}', '${tzOffset}')
         AND state = '${state}' AND route ='${roadName}' AND mm BETWEEN ${startmm} AND ${endmm}
     GROUP BY bin, mm
     ORDER BY bin, mm ASC
@@ -458,40 +527,104 @@ async function streamReadRows(tableReference, readOptions, onData) {
 
 const EVENTS_QUERY_TEMPLATE = `
 WITH polys AS (
-  SELECT id, route AS direction, mm, geog, heading, ST_GEOHASH(ST_CENTROID(geog), 5) AS gh
+  SELECT
+    id,
+    route AS direction,
+    mm,
+    geog,
+    heading
   FROM \`tmc-dashboards.shapefiles.smart_polys\`
-  WHERE state = '{state}' AND route = '{direction}' AND mtfcc = 'S1100' AND mm BETWEEN {start_mm} AND {end_mm} AND TIMESTAMP('{start_date}') BETWEEN active_date AND deactive_date
+  WHERE state = '{state}'
+    AND route = '{direction}'
+    AND mtfcc = 'S1100'
+    AND mm BETWEEN {start_mm} AND {end_mm}
+    AND (
+      active_date IS NULL
+      OR deactive_date IS NULL
+      OR TIMESTAMP('{start_date}') BETWEEN active_date AND deactive_date
+    )
 ),
-corr_gh AS (
-  SELECT DISTINCT geoHash FROM \`tmc-dashboards.metadata.smartpoly_geohash_map\` WHERE route = '{direction}'
-),
+
 events AS (
-  SELECT journeyId, bin_a1 as local_ts, accel_g, heading_a1, geog_a1 AS geog,
-    CASE WHEN accel_g >= {accel} THEN 'accel' WHEN accel_g <= {decel} THEN 'decel' ELSE 'IGNORE' END AS event_type
+  SELECT
+    journeyId,
+    bin_a1 AS local_ts,
+    accel_g,
+    heading_a1,
+    geog_a1 AS geog,
+    CASE
+      WHEN accel_g >= {accel} THEN 'accel'
+      WHEN accel_g <= {decel} THEN 'decel'
+      ELSE 'IGNORE'
+    END AS event_type
   FROM \`tmc-dashboards.streetlight.event_accel_interpolated\`
-  WHERE bin_a1 >= TIMESTAMP(DATETIME('{start_date} 00:00:00'), 'America/Indiana/Indianapolis')
-    AND bin_a1 < TIMESTAMP(DATETIME(DATE_ADD(DATE('{end_date}'), INTERVAL 1 DAY), '00:00:00'), 'America/Indiana/Indianapolis')
-    AND ST_GEOHASH(geog_a1, 5) IN (SELECT geoHash FROM corr_gh)
+  WHERE bin_a1 >= TIMESTAMP(DATETIME('{start_date} 00:00:00'), '{tzOffset}')
+    AND bin_a1 < TIMESTAMP(DATETIME(DATE_ADD(DATE('{end_date}'), INTERVAL 1 DAY), '00:00:00'), '{tzOffset}')
+
+  UNION ALL
+
+  SELECT
+    journeyId,
+    bin_a1 AS local_ts,
+    accel_g,
+    heading_a1,
+    geog_a1 AS geog,
+    CASE
+      WHEN accel_g >= {accel} THEN 'accel'
+      WHEN accel_g <= {decel} THEN 'decel'
+      ELSE 'IGNORE'
+    END AS event_type
+  FROM \`tmc-dashboards.streetlight.event_accel_interpolated_sample_nov9-16_2025\`
+  WHERE bin_a1 >= TIMESTAMP(DATETIME('{start_date} 00:00:00'), '{tzOffset}')
+    AND bin_a1 < TIMESTAMP(DATETIME(DATE_ADD(DATE('{end_date}'), INTERVAL 1 DAY), '00:00:00'), '{tzOffset}')
 ),
+
 filtered AS (
-  SELECT * FROM events WHERE event_type IN ('accel','decel')
+  SELECT *
+  FROM events
+  WHERE event_type IN ('accel','decel')
 ),
+
 joined AS (
-  SELECT p.direction, p.mm, f.local_ts, f.accel_g, f.event_type
-  FROM filtered f JOIN polys p ON ST_INTERSECTS(f.geog, p.geog) AND (ABS(f.heading_a1 - p.heading) < 15 OR ABS(f.heading_a1 - p.heading) > 345)
+  SELECT
+    p.direction,
+    p.mm,
+    f.local_ts,
+    f.accel_g,
+    f.event_type
+  FROM filtered f
+  JOIN polys p
+    ON ST_INTERSECTS(f.geog, p.geog)
+    AND (
+         ABS(f.heading_a1 - p.heading) < 15
+         OR ABS(f.heading_a1 - p.heading) > 345
+        )
 ),
+
 binned AS (
-  SELECT direction, ROUND(mm, 1) AS mm, local_ts, accel_g, event_type FROM joined
+  SELECT
+    direction,
+    ROUND(mm, 1) AS mm,
+    local_ts,
+    accel_g,
+    event_type
+  FROM joined
 )
-SELECT direction,        
-UNIX_SECONDS(
+
+SELECT
+  direction,
+  UNIX_SECONDS(
      TIMESTAMP_SECONDS(
        DIV(
-         UNIX_SECONDS(TIMESTAMP(DATETIME(local_ts, 'America/New_York'))), 
+         UNIX_SECONDS(TIMESTAMP(DATETIME(local_ts, '{tzOffset}'))), 
          {binSeconds}
        ) * {binSeconds}
      )
-   ) AS bin, mm, accel_g as speed, event_type FROM binned
+   ) AS bin, 
+  mm, 
+  accel_g as speed, 
+  event_type 
+FROM binned
 `;
 
 function formatQuery(template, params) {
@@ -524,9 +657,13 @@ app.post('/generate_heatmap_events', upload.none(), async (req, res) => {
             binSeconds = 60;
         }
 
+        const { timezone } = req.body;
+        const tzOffset = TZ_OFFSETS[timezone || 'EST'] || '-05:00';
+
         const query = formatQuery(EVENTS_QUERY_TEMPLATE, {
             start_date, end_date, direction, start_mm, end_mm,
-            accel: accelVal, decel: decelVal, binSeconds: binSeconds, state: stateParam
+            accel: accelVal, decel: decelVal, binSeconds: binSeconds, state: stateParam,
+            tzOffset: tzOffset
         });
 
         // Use standard BQ for events as it's a complex spatial join query, not a straight table read
@@ -549,6 +686,66 @@ app.post('/generate_heatmap_events', upload.none(), async (req, res) => {
         res.json(rows);
     } catch (e) {
         console.error(e);
+        res.status(500).json({ error: e.message });
+    }
+});
+
+app.post('/generate_heatmap_vizzion', upload.none(), async (req, res) => {
+    try {
+        const { start_date, end_date, direction, start_mm, end_mm, state, timezone } = req.body;
+        const stateParam = state || 'IN';
+        const tzOffset = TZ_OFFSETS[timezone] || '-05:00';
+
+        const query = `
+        SELECT
+            UNIX_SECONDS(time) as bin,
+            state,
+            route as direction,
+            mm
+        FROM \`tmc-dashboards.vizzion.vizzion_drives\`
+        WHERE state = @state
+          AND mm BETWEEN @min_mm AND @max_mm
+          AND TRIM(route) = @direction
+          AND time >= TIMESTAMP('${start_date}', '${tzOffset}') AND time < TIMESTAMP('${end_date}', '${tzOffset}')
+        ORDER BY time ASC
+        `;
+
+        const options = {
+            query: query,
+            params: {
+                state: stateParam,
+                min_mm: Math.min(parseFloat(start_mm), parseFloat(end_mm)),
+                max_mm: Math.max(parseFloat(start_mm), parseFloat(end_mm)),
+                direction: direction,
+                start_date: start_date,
+                end_date: moment(end_date).add(1, 'day').format('YYYY-MM-DD'),
+                tzOffset: tzOffset
+            }
+        };
+
+        const [job] = await bigquery.createQueryJob(options);
+        const [rows] = await job.getQueryResults();
+
+        const [metadata] = await job.getMetadata();
+        const stats = metadata.statistics;
+        const bytesVal = parseInt(stats.totalBytesBilled || stats.totalBytesProcessed || '0');
+        const costVal = (bytesVal / 1099511627776) * 6.25;
+
+        // Map rows to include event_type
+        const mappedRows = rows.map(r => ({
+            ...r,
+            event_type: 'vizzion'
+        }));
+
+        mappedRows.push({
+            meta: true,
+            bytes: bytesVal,
+            cost: costVal
+        });
+
+        res.json(mappedRows);
+    } catch (e) {
+        console.error("Vizzion Query Error:", e);
         res.status(500).json({ error: e.message });
     }
 });
